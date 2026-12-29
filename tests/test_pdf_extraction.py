@@ -1,5 +1,5 @@
 import unittest
-from src.aeternum.extract_pdf import Line, candidates
+from src.aeternum.extract_pdf import Line, candidates, merge_line_fragments
 
 class ExtractionTest(unittest.TestCase):
     def test_internal_numbers_and_roles(self):
@@ -36,3 +36,14 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(len(records[0]["lines"]),2)
         self.assertEqual(records[1]["section_heading"],"Nova seção")
         self.assertEqual(len(unassigned),1)
+
+    def test_merges_visual_fragments_and_uses_quote_boundary(self):
+        fragments = [Line(1, 110, 80.1, "comentário."),
+                     Line(1, 50, 80, "Um"),
+                     Line(1, 65, 60, "1. Teste", italic=True),
+                     Line(1, 74, 70, "“Resposta.”")]
+        merged = list(merge_line_fragments(fragments))
+        self.assertEqual(merged[-1].text, "Um comentário.")
+        records, _, _ = candidates(merged, 1, 1)
+        self.assertEqual(records[0]["lines"][-1]["role_candidate"],
+                         "comment_or_unclassified_candidate")
