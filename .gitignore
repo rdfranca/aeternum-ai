@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Aeternum: acervo privado, índices e fontes nunca vão para o repositório
+/private/
+/acervo-privado/
+*.indice.json
+indice-experimental.json
+liberados-rag.jsonl
+lote-*.jsonl
+lote-*.json
+/*.pdf

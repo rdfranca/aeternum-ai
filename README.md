@@ -20,6 +20,9 @@ python -m src.aeternum search data/synthetic.jsonl "acolhimento"
 O arquivo de exemplo é fictício e não deve ser usado em produção.
 Para incorporar a primeira obra, verifique a edição, a origem e a autorização de redistribuição e prepare um JSONL separado seguindo data/README.md. Não publique material sem autorização nem dados pessoais.
 
+## Modo experimental
+Busca semântica e respostas com fontes sobre um acervo privado, ainda sem aprovação humana, somente no computador local: [docs/experimental-rag.md](docs/experimental-rag.md).
+
 ## Estrutura
 - docs/: constituição e arquitetura.
 - data/: contrato do corpus e amostra fictícia.
