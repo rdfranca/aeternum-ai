@@ -1,0 +1,175 @@
+"""Índice vetorial local de testes com provedores de embeddings intercambiáveis."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from typing import Protocol
+
+from .__main__ import load_records, tokens
+
+class Embedder(Protocol):
+    name: str
+    identity: str
+    def encode(self, texts: list[str]) -> list[list[float]]: ...
+
+class HashingEmbedder:
+    """Baseline lexical determinístico; NÃO é um modelo semântico."""
+    name = "lexical-hash"
+    def __init__(self, dimension=512):
+        if type(dimension) is not int or not 16 <= dimension <= 8192:
+            raise ValueError("dimensão inválida")
+        self.dimension = dimension
+        self.identity = f"sha256-token-hash-v1:{dimension}"
+
+    def encode(self, texts):
+        output=[]
+        for text in texts:
+            vector=[0.0]*self.dimension
+            for token in sorted(tokens(text)):
+                digest=hashlib.sha256(token.encode("utf-8")).digest()
+                slot=int.from_bytes(digest[:8],"big") % self.dimension
+                vector[slot]+=1.0 if digest[8] & 1 else -1.0
+            output.append(vector)
+        return output
+
+class LocalSentenceTransformer:
+    """Adaptador neural local; sem baixar pesos automaticamente."""
+    name="sentence-transformer-local"
+    def __init__(self, directory, revision):
+        location=Path(directory).resolve()
+        if not location.is_dir() or not revision.strip():
+            raise ValueError("informe diretório do modelo local e identificador da revisão")
+        self.identity=revision
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:
+            raise ValueError("dependência opcional ausente: requirements-embeddings.txt") from exc
+        # Identidade inclui hash dos arquivos do modelo; impede reuso de índice com pesos diferentes.
+        digest=hashlib.sha256()
+        for path in sorted(location.rglob("*")):
+            if path.is_file():
+                rel=path.relative_to(location).as_posix().encode("utf-8")
+                digest.update(len(rel).to_bytes(8,"big"))
+                digest.update(rel)
+                content=hashlib.sha256()
+                with path.open("rb") as source:
+                    for block in iter(lambda:source.read(1024*1024),b""):
+                        content.update(block)
+                digest.update(content.digest())
+        self.identity=f"{revision}:{digest.hexdigest()}"
+        self.model=SentenceTransformer(str(location),local_files_only=True,trust_remote_code=False)
+
+    def encode(self,texts):
+        return self.model.encode(texts,normalize_embeddings=True,convert_to_numpy=True,
+                                 show_progress_bar=False).tolist()
+
+def normalized(vector):
+    if not isinstance(vector,list) or not vector or any(type(x) not in (float,int) or not math.isfinite(x) for x in vector):
+        raise ValueError("vetor inválido")
+    norm=math.hypot(*vector)
+    if not math.isfinite(norm) or norm==0:
+        raise ValueError("vetor nulo ou norma inválida")
+    return [x/norm for x in vector]
+
+def test_corpus_only(records):
+    if not records or any(r.get("rights")!="synthetic" for r in records):
+        raise ValueError("esta versão permite somente dados sintéticos; acervo real depende de aprovação e controle de direitos")
+
+def provider_meta(embedder):
+    return {"provider":embedder.name,"model_identity":embedder.identity}
+
+def build_index(records,embedder):
+    test_corpus_only(records)
+    vectors=embedder.encode([r["text"] for r in records])
+    if len(vectors)!=len(records):
+        raise ValueError("quantidade de embeddings divergente")
+    vectors=[normalized(v) for v in vectors]
+    dimension=len(vectors[0])
+    if any(len(v)!=dimension for v in vectors):
+        raise ValueError("dimensões inconsistentes")
+    return {"schema_version":"0.1","synthetic_only":True,
+            **provider_meta(embedder),"dimension":dimension,
+            "entries":[{"id":r["id"],"record_sha256":r["record_sha256"],"vector":v}
+                       for r,v in zip(records,vectors)]}
+
+def retrieve(index,records,query,embedder,top_k=5):
+    test_corpus_only(records)
+    if not query.strip() or type(top_k) is not int or top_k<1:
+        raise ValueError("consulta ou top_k inválido")
+    if not isinstance(index,dict) or index.get("schema_version")!="0.1" or index.get("synthetic_only") is not True:
+        raise ValueError("índice incompatível")
+    if any(index.get(key)!=value for key,value in provider_meta(embedder).items()):
+        raise ValueError("provedor ou modelo diferente do utilizado na indexação")
+    entries=index.get("entries")
+    if not isinstance(entries,list) or len(entries)!=len(records):
+        raise ValueError("índice incompleto")
+    indexed={e["id"]:e["record_sha256"] for e in entries}
+    actual={r["id"]:r["record_sha256"] for r in records}
+    if len(indexed)!=len(entries) or indexed!=actual:
+        raise ValueError("índice desatualizado em relação ao corpus")
+    query_vectors=embedder.encode([query])
+    if len(query_vectors)!=1:
+        raise ValueError("quantidade de embeddings da consulta divergente")
+    q=normalized(query_vectors[0])
+    dimension=index.get("dimension")
+    if type(dimension) is not int or len(q)!=dimension:
+        raise ValueError("dimensão da consulta incompatível")
+    by_id={r["id"]:r for r in records}
+    hits=[]
+    for entry in entries:
+        v=normalized(entry["vector"])
+        if len(v)!=dimension:
+            raise ValueError("dimensão de entrada incompatível")
+        score=max(-1.0,min(1.0,math.fsum(a*b for a,b in zip(q,v))))
+        if embedder.name=="lexical-hash" and score<=0:
+            continue
+        hit=by_id[entry["id"]]
+        hits.append({"id":hit["id"],"score":score,"record_sha256":hit["record_sha256"],
+                     "reference":{"work":hit["work"],"edition":hit["edition"],"locator":hit["locator"],
+                                  "language":hit["language"],"source":hit["source"]},
+                     "text":hit["text"],"synthetic":True})
+    return sorted(hits,key=lambda item:(-item["score"],item["id"]))[:top_k]
+
+def get_embedder(args):
+    if args.model_dir is None and args.model_revision is None:
+        return HashingEmbedder()
+    if args.model_dir is None or args.model_revision is None:
+        raise ValueError("use --model-dir e --model-revision juntos")
+    return LocalSentenceTransformer(args.model_dir,args.model_revision)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model-dir",type=Path)
+    p.add_argument("--model-revision")
+    commands=p.add_subparsers(dest="command",required=True)
+    for cmd in ("index","search"):
+        c=commands.add_parser(cmd)
+        c.add_argument("corpus",type=Path)
+        c.add_argument("index",type=Path)
+        if cmd=="search":
+            c.add_argument("query")
+            c.add_argument("--top-k",type=int,default=5)
+    a=p.parse_args()
+    try:
+        records=load_records(a.corpus)
+        test_corpus_only(records)
+        embedder=get_embedder(a)
+        if a.command=="index":
+            index=build_index(records,embedder)
+            with a.index.open("x",encoding="utf-8") as out:
+                json.dump(index,out,ensure_ascii=False,allow_nan=False)
+                out.write("\n")
+            print(json.dumps({k:v for k,v in index.items() if k!="entries"},ensure_ascii=False))
+        else:
+            index=json.loads(a.index.read_text(encoding="utf-8"))
+            hits=retrieve(index,records,a.query,embedder,a.top_k)
+            print(json.dumps({"provider":embedder.name,"hits":hits},ensure_ascii=False,indent=2))
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError) as exc:
+        print(f"Erro: {exc}",file=sys.stderr)
+        return 1
+    return 0
+
+if __name__=="__main__":
+    raise SystemExit(main())
