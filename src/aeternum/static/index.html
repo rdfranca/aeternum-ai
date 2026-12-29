@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aeternum — Ambiente de testes</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Aeternum início"><span class="symbol" aria-hidden="true">∞</span> Aeternum</a>
+    <span class="mode" id="mode">Ambiente de testes</span>
+  </header>
+  <main class="shell">
+    <section class="intro" aria-labelledby="welcome">
+      <p class="mark" aria-hidden="true">∞</p>
+      <h1 id="welcome">O que deseja compreender?</h1>
+      <p>Conhecimento que atravessa existências.</p>
+    </section>
+    <aside class="notice">Esta versão usa exclusivamente dados fictícios. Não oferece respostas doutrinárias reais.</aside>
+    <section id="conversation" class="conversation" aria-live="polite" aria-label="Conversa"></section>
+    <div class="suggestions" aria-label="Perguntas de teste">
+      <button type="button" data-question="acolhimento">Acolhimento</button>
+      <button type="button" data-question="referência verificável">Referência verificável</button>
+    </div>
+    <form id="ask-form">
+      <label for="question">Sua pergunta</label>
+      <div class="input-row">
+        <textarea id="question" name="question" rows="2" maxlength="4000" placeholder="Experimente uma pergunta de teste..." required></textarea>
+        <button id="send" class="send" type="submit">Enviar <span aria-hidden="true">↑</span></button>
+      </div>
+      <p id="status" class="status" role="status"></p>
+    </form>
+    <footer>Ambiente local de desenvolvimento · Sem histórico persistente</footer>
+  </main>
+</body>
+</html>
