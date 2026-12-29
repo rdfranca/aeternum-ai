@@ -20,6 +20,23 @@ class Line:
     kind: str = "body"
     italic: bool = False
 
+def merge_line_fragments(lines, tolerance=0.8):
+    """Reúne fragmentos de uma mesma linha visual, preservando posição à esquerda."""
+    groups = []
+    for line in sorted(lines, key=lambda l: (l.page, l.y, l.x)):
+        if (groups and line.page == groups[-1][0].page
+                and line.kind == groups[-1][0].kind
+                and abs(line.y - groups[-1][0].y) <= tolerance):
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    for group in groups:
+        ordered = sorted(group, key=lambda l: l.x)
+        total = sum(len(l.text.strip()) for l in ordered)
+        italic = sum(len(l.text.strip()) for l in ordered if l.italic) > total / 2
+        yield Line(ordered[0].page, ordered[0].x, min(l.y for l in ordered),
+                   " ".join(l.text.strip() for l in ordered), ordered[0].kind, italic)
+
 def pdf_lines(path, first_page, last_page):
     """Perfil do PDF Livris. Preserva texto por linha e não aplica OCR."""
     try:
@@ -50,7 +67,7 @@ def pdf_lines(path, first_page, last_page):
                     kind = "heading" if all("Playfair" in s["font"] for s in body) else "body"
                     item = Line(index + 1, x, y, text, kind, italics > chars / 2)
                     found[(round(x, 2), round(y, 2), text)] = item
-            yield from sorted(found.values(), key=lambda l: (round(l.y, 1), l.x))
+            yield from merge_line_fragments(found.values())
 
 def candidates(lines, first, last, skip=()):
     if first < 1 or last < first or any(n < first or n > last for n in skip):
@@ -61,6 +78,7 @@ def candidates(lines, first, last, skip=()):
     headings = []
     pending_heading = False
     role = None
+    response_open = False
     for line in lines:
         if line.kind == "heading":
             if not pending_heading:
@@ -77,6 +95,7 @@ def candidates(lines, first, last, skip=()):
                       "review_required": True, "lines": []}
             records.append(active)
             pending_heading = False
+            response_open = False
         elif active is None or pending_heading:
             # Preservar separadamente corpo não numerado para revisão.
             unassigned.append({"page": line.page, "section_heading": " ".join(headings),
@@ -89,10 +108,12 @@ def candidates(lines, first, last, skip=()):
                 inner_numbers.append({"within": active["question_number"], "number": number, "page": line.page})
             if SUB.match(line.text):
                 role = "subquestion_candidate"
+                response_open = False
             elif line.italic and role in ("question_candidate", "subquestion_candidate"):
                 pass
-            elif line.x >= 72 or line.text.lstrip().startswith(("“", "«")):
+            elif response_open or (line.x >= 72 and line.text.lstrip().startswith(("“", "«"))):
                 role = "response_candidate"
+                response_open = not line.text.rstrip().endswith(("”", "»"))
             elif role != "numbered_text_candidate":
                 role = "comment_or_unclassified_candidate"
         active["lines"].append({"page": line.page, "role_candidate": role,
