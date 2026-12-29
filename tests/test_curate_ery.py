@@ -2,8 +2,8 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from src.aeternum.curate_ery import (approve, character_check, close, curate, french_items,
-                                     item_status, read_json, write_json)
+from src.aeternum.curate_ery import (approve, assess, character_check, close, curate, curation_hash,
+                                     french_items, load_reviews, unnumbered, write_json)
 from src.aeternum.extract_ery import group_lines, layout_line
 
 BLUE, BLACK, GRAY = 0x365F91, 0x000000, 0x7F7F7F
@@ -112,34 +112,97 @@ class FrenchTest(unittest.TestCase):
         self.assertFalse(close("699", "606"))
 
 
+def note(**changes):
+    return {"id": "q0001-n1", "type": "divergencia_de_sentido", "severity": "grave",
+            "hypothesis": "possivel_erro_de_traducao", "edition_check": "pendente_10a_edicao",
+            "passage": "Texto fictício", "detail": "Sentido invertido.",
+            "french_reference": {"edition": "12ª", "passage": "Texte fictif", "pdf_page": 7,
+                                 "verified_on": "ocr"}, **changes}
+
+
 class ReviewTest(unittest.TestCase):
-    item = {"question_number": 1, "content_sha256": "a", "flags": []}
+    item = {"id": "q0001", "question_number": 1, "content_sha256": "a", "flags": [],
+            "text": "Texto fictício.", "french": {"pages": [7]}}
 
-    def test_nothing_is_approved_automatically(self):
-        self.assertEqual(item_status(self.item, None)[0], "auto_checked")
-        self.assertEqual(item_status({**self.item, "flags": ["linha_recuperada"]}, None)[0], "needs_human")
+    def ai(self, *notes, content="a"):
+        return {"id": "q0001", "content_sha256": content, "reviewer_type": "ai",
+                "reviewer": "modelo", "date": "2026-01-01", "curation_notes": list(notes)}
 
-    def test_review_expires_when_content_changes(self):
-        review = {"status": "ai_compared", "content_sha256": "b"}
-        self.assertEqual(item_status(self.item, review)[0], "pending")
+    def human(self, *notes, content="a"):
+        return {"content_sha256": content, "curation_sha256": curation_hash(notes),
+                "reviewer_type": "human", "reviewer": "Pessoa Fictícia", "date": "2026-01-01"}
 
-    def test_human_approval_needs_identified_person(self):
-        review = {"status": "human_approved", "content_sha256": "a", "reviewer_type": "ai",
-                  "reviewer": "modelo", "date": "2026-01-01"}
-        with self.assertRaises(ValueError):
-            item_status(self.item, review)
+    def test_nothing_is_approved_or_released_automatically(self):
+        for ai in (None, self.ai()):
+            state = assess(self.item, ai, None)
+            self.assertIn(state["status"], ("auto_checked", "ai_compared"))
+            self.assertFalse(state["rag_release"]["eligible"])
 
-    def test_approval_keeps_history(self):
+    def test_severity_sends_to_human(self):
+        self.assertEqual(assess(self.item, self.ai(note(severity="moderada")), None)["status"], "needs_human")
+        self.assertEqual(assess(self.item, self.ai(note(severity="leve")), None)["status"], "ai_compared")
+
+    def test_grave_note_blocks_release_even_when_approved(self):
+        state = assess(self.item, self.ai(note()), self.human(note()))
+        self.assertEqual(state["status"], "human_approved")
+        self.assertEqual(state["rag_release"], {"eligible": False, "blocked_by": ["divergencia_grave:q0001-n1"]})
+        light = note(severity="leve")
+        self.assertTrue(assess(self.item, self.ai(light), self.human(light))["rag_release"]["eligible"])
+
+    def test_meaningful_note_change_invalidates_approval(self):
+        before = note(severity="leve")
+        for change in ({"severity": "moderada"}, {"detail": "Outro sentido."}, {"passage": "fictício"},
+                       {"hypothesis": "possivel_variante_de_edicao"}, {"edition_check": "10a_difere_da_12a"}):
+            state = assess(self.item, self.ai({**before, **change}), self.human(before))
+            self.assertEqual(state["status"], "needs_human", change)
+            self.assertIn("notas", state["status_reason"])
+            self.assertFalse(state["rag_release"]["eligible"])
+        self.assertEqual(assess(self.item, self.ai(before, note(id="q0001-n2", severity="leve")),
+                                self.human(before))["status"], "needs_human")
+
+    def test_formal_note_change_keeps_approval(self):
+        before = note(severity="leve")
+        after = note(severity="leve", id="q0001-n9", detail="  sentido  invertido",
+                     french_reference={**before["french_reference"], "verified_on": "facsimile"})
+        self.assertEqual(assess(self.item, self.ai(after), self.human(before))["status"], "human_approved")
+
+    def test_text_change_invalidates_everything(self):
+        self.assertEqual(assess(self.item, self.ai(content="b"), None)["status"], "pending")
+        self.assertEqual(assess(self.item, self.ai(), self.human(content="b"))["status"], "pending")
+
+    def test_note_must_match_sources(self):
+        wrong_page = note(french_reference={**note()["french_reference"], "pdf_page": 8})
+        for bad in (note(passage="ausente"), note(french_reference=None), note(severity="x"), wrong_page):
+            with self.assertRaises(ValueError):
+                assess(self.item, self.ai(bad), None)
+
+    def test_ai_and_human_reviews_stay_apart(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
             write_json(out / "itens.json", [self.item])
-            write_json(out / "revisoes/lote-01.json", [{"question_number": 1, "content_sha256": "a",
-                       "status": "ai_compared", "findings": [{"type": "x", "detail": "y"}]}])
-            approve(out, [1], "Pessoa Fictícia", "2026-01-01", "")
-            review = read_json(out / "revisoes/lote-01.json")[0]
-        self.assertEqual(item_status(self.item, review)[0], "human_approved")
-        self.assertEqual(review["history"][0]["status"], "ai_compared")
-        self.assertEqual(review["findings"][0]["type"], "x")
+            write_json(out / "revisoes/ia/lote-01.json", [self.ai(note(severity="leve"))])
+            original = (out / "revisoes/ia/lote-01.json").read_bytes()
+            approve(out, ["q0001"], "Pessoa Fictícia", "2026-01-01", "")
+            approve(out, ["q0001"], "Outra Pessoa", "2026-01-02", "")
+            self.assertEqual((out / "revisoes/ia/lote-01.json").read_bytes(), original)
+            ai, human = load_reviews(out / "revisoes")
+            self.assertEqual(assess(self.item, ai["q0001"], human["q0001"])["status"], "human_approved")
+            self.assertEqual(human["q0001"]["history"][0]["reviewer"], "Pessoa Fictícia")
+            write_json(out / "revisoes/humanas/lote-01.json", [self.ai()])
+            with self.assertRaises(ValueError):
+                load_reviews(out / "revisoes")
+
+
+class UnnumberedTest(unittest.TestCase):
+    def test_gray_paragraph_becomes_record_and_index_is_ignored(self):
+        built = (page().add("“índice”", BLUE, 120).add("Parágrafo de Kardec", GRAY, 75.1, 15)
+                 .add("que continua.", GRAY, size=15).add("1. Pergunta?", gap=42).add("“Sim.”", BLUE, 75.1))
+        records, aux, loose, _ = group_lines(built.rows, 1, 1)
+        result = unnumbered({"records": records, "auxiliary_lines": aux, "unassigned_lines": loose})
+        self.assertEqual([r["text"] for r in result], ["Parágrafo de Kardec que continua."])
+        self.assertEqual(result[0]["precedes_question"], 1)
+        self.assertEqual(result[0]["section"], "Seção")
+        self.assertNotIn("question_number", result[0])
 
 
 if __name__ == "__main__":

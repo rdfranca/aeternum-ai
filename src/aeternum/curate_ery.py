@@ -22,12 +22,18 @@ FR_SHA256 = "6cb57a549f8b55875d27d70450d83907e87d03330359e741fd31892a9af9735f"
 FR_EDITION = "12ª edição francesa, Didier et Cie, Paris, 1864"
 FR_SOURCE = "https://gallica.bnf.fr/ark:/12148/bpt6k321436w"
 LAST, BATCH = 1019, 50
+EDITION_ID = "kardec-ery-lopes-v49"
 COLORS = {0x365F91: "blue", 0x000000: "black", 0x7F7F7F: "gray"}
 SUB = re.compile(r"^(\d{1,4})\s?-\s?([a-z])([.)])\s*", re.I)
 CHAPTER = re.compile(r"^CAPÍTULO (?:[IVXL]+|PRIMEIRO)$")
 ORDER = re.compile(r"^(?:PRIMEIRA|SEGUNDA|TERCEIRA) ORDEM\b")
 LIST = re.compile(r"^\d{1,2}\.\s")
 STATUSES = ("pending", "auto_checked", "ai_compared", "needs_human", "human_approved")
+SEVERITIES = ("informativa", "leve", "moderada", "grave")
+NOTE_TYPES = ("divergencia_de_sentido", "diferenca_de_redacao", "erro_tipografico", "estrutura")
+HYPOTHESES = ("possivel_erro_de_traducao", "escolha_de_traducao", "possivel_variante_de_edicao",
+              "indeterminada", "nao_se_aplica")
+EDITION_CHECKS = ("pendente_10a_edicao", "10a_igual_a_12a", "10a_difere_da_12a", "nao_se_aplica")
 # Sinalizações que exigem decisão de uma pessoa; as demais apenas orientam a conferência.
 BLOCKING = {"numeracao_editorial", "rotulo_subquestao_atipico", "nota_nao_vinculada",
             "nota_autoria_indeterminada", "linha_recuperada",
@@ -267,7 +273,7 @@ def add_colors(candidates, pdf):
                     key = (index + 1, tuple(round(v, 2) for v in line["bbox"]))
                     colors[key] = [(s["text"], s["color"]) for s in line["spans"] if s["text"]]
     small = [l for l in candidates["auxiliary_lines"] if l["kind"] == "small_text"]
-    for group in [small] + [r["lines"] for r in candidates["records"]]:
+    for group in [small, candidates["unassigned_lines"]] + [r["lines"] for r in candidates["records"]]:
         for line in group:
             found = colors[(line["page"], tuple(line["bbox"]))]
             if [t for t, _ in found] != [s["text"] for s in line["spans"]]:
@@ -339,7 +345,7 @@ def curate(candidates, note_authors=None):
         if text.count("“") != text.count("”"):
             flags.append("aspas_desbalanceadas")
         body = {"question_number": number, "segments": segments, "notes": attached}
-        items.append({**body, "text": text,
+        items.append({"id": f"{EDITION_ID}-q{number:04d}", "record_type": "question", **body, "text": text,
                       "page_start": start["page"], "page_end": max(end["page"], record["lines"][-1]["page"]),
                       **context_at(stack, start["page"], start["bbox"][1]),
                       "numbering": "translator" if number == 1011 else "source",
@@ -348,6 +354,37 @@ def curate(candidates, note_authors=None):
                       "corrections": corrections, "flags": sorted(set(flags))})
     loose = [n for k, n in notes.items() if k not in used]
     return items, loose
+
+
+def unnumbered(candidates):
+    """Parágrafos de Kardec (cinza) situados entre um título e a questão seguinte."""
+    rows = visual_rows([l for l in candidates["unassigned_lines"]
+                        if COLORS.get(l["spans"][0]["color"]) == "gray"])
+    stack, result, count = outline(candidates), [], Counter()
+    for block in paragraphs(rows):
+        text, notes, emphasis = join_rows(block["rows"])
+        if notes:
+            raise ValueError("parágrafo sem número com nota: rever vínculo")
+        page, y = block["rows"][0]["page"], block["rows"][0]["y"]
+        count[page] += 1
+        key = f"p{page:04d}-{count[page]}"
+        following = next(r["question_number"] for r in candidates["records"]
+                         if (r["lines"][0]["page"], r["lines"][0]["bbox"][1]) > (page, y))
+        part = {"role": "comment", "label": key, "text": text,
+                "pages": sorted({r["page"] for r in block["rows"]})}
+        if emphasis:
+            part["emphasis"] = emphasis
+        body = {"paragraph": key, "segments": [part], "notes": []}
+        result.append({"id": f"{EDITION_ID}-{key}", "record_type": "unnumbered_paragraph",
+                       "precedes_question": following, "segments": [part], "notes": [], "text": text,
+                       "page_start": page, "page_end": part["pages"][-1], **context_at(stack, page, y),
+                       "numbering": "none", "corrections": [], "flags": [],
+                       "candidate_sha256": digest([l for r in block["rows"] for l in r["parts"]]),
+                       "content_sha256": digest(body)})
+    expected = re.sub(r"\s", "", "".join(r["text"] for r in rows))
+    if expected != re.sub(r"\s", "", "".join(p["text"] for p in result)):
+        raise ValueError("parágrafos sem número: texto difere do extraído")
+    return result
 
 
 def character_check(original, items):
@@ -451,6 +488,10 @@ def french_lines(pdf, first=59, last=518):
                 image = doc[index].get_pixmap(dpi=300, colorspace=fitz.csGRAY).tobytes("png")
                 text = subprocess.run(["tesseract", "-", "-", "-l", "fra", "--psm", "6"], input=image,
                                       capture_output=True, check=True).stdout.decode("utf-8")
+                words = text.split()
+                real = sum(bool(re.fullmatch(r"\W*[^\W\d_]{4,}\W*", w)) for w in words)
+                if not words or real / len(words) < 0.3:
+                    continue  # verso em branco: o OCR só leu ruído do papel
                 reread.append(index + 1)
             lines += [(index + 1, t) for t in text.split("\n") if t.strip()]
     return lines, reread
@@ -493,52 +534,151 @@ def batch_range(batch):
     return first, min(LAST, first + BATCH - 1)
 
 
-def item_status(item, review):
-    """Uma revisão só vale para o conteúdo exato (content_sha256) que foi lido."""
-    if review and review["content_sha256"] != item["content_sha256"]:
-        return "pending", "revisão anterior invalidada: o conteúdo mudou"
-    if review:
-        status = review["status"]
-        if status not in STATUSES:
-            raise ValueError(f"status inválido: {status}")
-        if status == "human_approved" and not (review.get("reviewer_type") == "human"
-                                               and review.get("reviewer") and review.get("date")):
+def check_note(note, text):
+    """Valida a estrutura e prende a nota a um trecho literal do registro."""
+    for field, options in (("type", NOTE_TYPES), ("severity", SEVERITIES),
+                           ("hypothesis", HYPOTHESES), ("edition_check", EDITION_CHECKS)):
+        if note.get(field) not in options:
+            raise ValueError(f"nota {note.get('id')}: {field} inválido")
+    if not note.get("id") or not note.get("detail", "").strip():
+        raise ValueError("nota sem identificador ou descrição")
+    passage = note.get("passage")
+    if (note["type"] != "estrutura" and not passage) or (passage and passage not in text):
+        raise ValueError(f"nota {note['id']}: trecho não encontrado no registro")
+    reference = note.get("french_reference")
+    if note["type"] in ("divergencia_de_sentido", "diferenca_de_redacao") and not (
+            reference and reference.get("passage") and reference.get("pdf_page")
+            and reference.get("edition")):
+        raise ValueError(f"nota {note['id']}: falta a referência francesa")
+
+
+def curation_hash(notes):
+    """Resume o que as notas afirmam. Página, imagem ou OCR, espaços e caixa não contam."""
+    plain = lambda v: re.sub(r"\s+", " ", v or "").strip(" .;").casefold()
+    meaning = []
+    for note in notes:
+        reference = note.get("french_reference") or {}
+        meaning.append([note["type"], note["severity"], note["hypothesis"], note["edition_check"],
+                        plain(note.get("passage")), plain(note["detail"]),
+                        plain(reference.get("edition")), plain(reference.get("passage"))])
+    return digest(sorted(meaning))
+
+
+def assess(item, ai, human):
+    """Deriva status, notas e liberação. IA nunca aprova; aprovação vale para texto e notas exatos."""
+    notes, reason = [], None
+    if ai and ai["content_sha256"] == item["content_sha256"]:
+        notes = ai["curation_notes"]
+        for note in notes:
+            check_note(note, item["text"])
+            page = (note.get("french_reference") or {}).get("pdf_page")
+            if page and page not in (item.get("french") or {}).get("pages", [page]):
+                raise ValueError(f"nota {note['id']}: página {page} não pertence ao item no francês")
+        doubtful = any(n["severity"] in ("grave", "moderada") for n in notes)
+        status = "needs_human" if doubtful or BLOCKING & set(item["flags"]) else "ai_compared"
+    elif ai:
+        status, reason = "pending", "leitura anterior invalidada: o texto mudou"
+    else:
+        status = "needs_human" if BLOCKING & set(item["flags"]) else "auto_checked"
+    marker = curation_hash(notes)
+    if human:
+        if human.get("reviewer_type") != "human" or not human.get("reviewer") or not human.get("date"):
             raise ValueError("aprovação humana exige revisor humano identificado e data")
-        return status, None
-    return ("needs_human" if BLOCKING & set(item["flags"]) else "auto_checked"), None
+        if human["content_sha256"] != item["content_sha256"]:
+            status, reason = "pending", "aprovação invalidada: o texto mudou"
+        elif human["curation_sha256"] != marker:
+            status, reason = "needs_human", "aprovação invalidada: as notas de curadoria mudaram"
+        else:
+            status = "human_approved"
+    blocked = [f"divergencia_grave:{n['id']}" for n in notes if n["severity"] == "grave"]
+    if status != "human_approved":
+        blocked.insert(0, "sem_aprovacao_humana_valida")
+    return {"status": status, "status_reason": reason, "curation_notes": notes,
+            "curation_sha256": marker, "rag_release": {"eligible": not blocked, "blocked_by": blocked}}
 
 
 def load_reviews(folder):
-    reviews = {}
-    for path in sorted(folder.glob("lote-*.json")):
-        for review in read_json(path):
-            n = review["question_number"]
-            if n in reviews:
-                raise ValueError(f"revisão duplicada do item {n}")
-            reviews[n] = review
-    return reviews
+    """Leituras de IA (revisoes/ia) e aprovações (revisoes/humanas) ficam em arquivos separados."""
+    result = []
+    for name, kind in (("ia", "ai"), ("humanas", "human")):
+        reviews = {}
+        for path in sorted((folder / name).glob("lote-*.json")):
+            for review in read_json(path):
+                if review.get("reviewer_type") != kind:
+                    raise ValueError(f"{path.name}: revisão {kind} misturada com outra origem")
+                if review["id"] in reviews:
+                    raise ValueError(f"revisão duplicada: {review['id']}")
+                reviews[review["id"]] = review
+        result.append(reviews)
+    return result
 
 
-def approve(out, numbers, reviewer, date, comment):
-    """Registra decisão de uma pessoa, presa ao hash do conteúdo atual."""
-    items = {i["question_number"]: i for i in read_json(out / "itens.json")}
+def unit_batch(item):
+    return (item.get("question_number", item.get("precedes_question")) - 1) // BATCH + 1
+
+
+def approve(out, ids, reviewer, date, comment):
+    """Registra decisão de uma pessoa, presa ao texto e às notas atuais."""
+    items = {i["id"]: i for i in read_json(out / "itens.json") + read_json(out / "paragrafos.json", [])}
     if not reviewer.strip():
         raise ValueError("informe o nome do revisor")
-    for number in numbers:
-        batch = (number - 1) // BATCH + 1
-        path = out / "revisoes" / f"lote-{batch:02d}.json"
+    ai, _ = load_reviews(out / "revisoes")
+    for key in ids:
+        if key not in items:
+            raise ValueError(f"registro inexistente: {key}")
+        state = assess(items[key], ai.get(key), None)
+        if state["status"] == "pending":
+            raise ValueError(f"{key}: a leitura está desatualizada; refaça antes de aprovar")
+        path = out / "revisoes" / "humanas" / f"lote-{unit_batch(items[key]):02d}.json"
         reviews = read_json(path, [])
-        old = next((r for r in reviews if r["question_number"] == number), None)
+        old = next((r for r in reviews if r["id"] == key), None)
+        history = (old or {}).get("history", [])
+        if old:
+            history = history + [{k: v for k, v in old.items() if k != "history"}]
         reviews = [r for r in reviews if r is not old]
-        reviews.append({"question_number": number, "content_sha256": items[number]["content_sha256"],
-                        "status": "human_approved", "reviewer_type": "human", "reviewer": reviewer,
-                        "date": date, "comment": comment, "findings": (old or {}).get("findings", []),
-                        "history": (old or {}).get("history", []) + ([{k: v for k, v in old.items()
-                                    if k != "history"}] if old else [])})
-        write_json(path, sorted(reviews, key=lambda r: r["question_number"]))
+        reviews.append({"id": key, "content_sha256": items[key]["content_sha256"],
+                        "curation_sha256": state["curation_sha256"], "reviewer_type": "human",
+                        "reviewer": reviewer, "date": date, "comment": comment, "history": history})
+        write_json(path, sorted(reviews, key=lambda r: r["id"]))
 
 
-def build_batch(batch, items, reviews, source_card, pdf, out):
+def enrich(record, item):
+    """Acrescenta os campos de curadoria a um registro do contrato."""
+    record.update({k: item[k] for k in ("record_type", "page_start", "page_end", "book", "chapter",
+                   "section", "segments", "notes", "numbering", "candidate_sha256", "content_sha256",
+                   "curation_notes", "curation_sha256", "rag_release")})
+    record["editorial_status"] = item["status"]
+    record["original_reference"] = {"edition": FR_EDITION, "source": FR_SOURCE,
+                                    "source_sha256": FR_SHA256,
+                                    "pages": (item.get("french") or {}).get("pages", [])}
+    record["record_sha256"] = record_hash(record)
+    return record
+
+
+def write_jsonl(path, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        for record in records:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    if records:
+        load_records(path)
+
+
+def finish_manifest(manifest, records):
+    manifest["records"] = {r["id"]: r["record_sha256"] for r in records}
+    manifest["content"] = {r["id"]: r["content_sha256"] for r in records}
+    manifest["curation"] = {r["id"]: r["curation_sha256"] for r in records}
+    manifest["status_counts"] = dict(Counter(r["editorial_status"] for r in records))
+    return manifest
+
+
+def card_metadata(source_card):
+    keys = ("work", "author", "edition", "edition_id", "language", "translator", "source",
+            "source_revision", "rights", "rights_evidence")
+    return {k: source_card[k] for k in keys}
+
+
+def build_batch(batch, items, source_card, pdf, out):
     """Passa pelo importador do projeto e acrescenta os campos de curadoria."""
     first, last = batch_range(batch)
     chosen = [i for i in items if first <= i["question_number"] <= last]
@@ -547,53 +687,87 @@ def build_batch(batch, items, reviews, source_card, pdf, out):
     normalized = work / f"lote-{batch:02d}.md"
     normalized.write_text("".join(f"## Questão {i['question_number']}\n{i['text']}\n\n" for i in chosen),
                           encoding="utf-8", newline="\n")
-    keys = ("work", "author", "edition", "edition_id", "language", "translator", "source",
-            "source_revision", "rights", "rights_evidence")
     metadata = work / "metadados.json"
-    write_json(metadata, {k: source_card[k] for k in keys})
+    write_json(metadata, card_metadata(source_card))
     records, manifest = ingest(pdf, normalized, metadata, first, last)
     for record, item in zip(records, chosen):
-        if record["text"] != item["text"]:
+        if record["text"] != item["text"] or record["id"] != item["id"]:
             raise ValueError(f"importador alterou o item {item['question_number']}")
-        review = reviews.get(item["question_number"])
-        status, reason = item_status(item, review)
-        record.update({k: item[k] for k in ("page_start", "page_end", "book", "chapter", "section",
-                       "segments", "notes", "numbering", "candidate_sha256", "content_sha256")})
-        record["editorial_status"] = status
-        record["original_reference"] = {"edition": FR_EDITION, "source": FR_SOURCE,
-                                        "source_sha256": FR_SHA256,
-                                        "pages": (item.get("french") or {}).get("pages", [])}
-        record["record_sha256"] = record_hash(record)
-        item["status"], item["status_reason"] = status, reason
-    target = out / "jsonl" / f"lote-{batch:02d}.jsonl"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8", newline="\n") as stream:
-        for record in records:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    load_records(target)
-    manifest["records"] = {r["id"]: r["record_sha256"] for r in records}
-    manifest["content"] = {r["id"]: r["content_sha256"] for r in records}
-    manifest["status_counts"] = dict(Counter(r["editorial_status"] for r in records))
-    write_json(out / "manifestos" / f"lote-{batch:02d}.json", manifest)
+        enrich(record, item)
+    write_jsonl(out / "jsonl" / f"lote-{batch:02d}.jsonl", records)
+    write_json(out / "manifestos" / f"lote-{batch:02d}.json", finish_manifest(manifest, records))
+    return records
 
 
-def report(items, reviews, out):
+def build_paragraphs(items, source_card, pdf, out):
+    """O importador só aceita questões; estes registros seguem os mesmos campos e hashes."""
+    normalized = out / "normalizado" / "paragrafos-sem-numero.md"
+    normalized.parent.mkdir(parents=True, exist_ok=True)
+    normalized.write_text("".join(f"## {i['id']}\n{i['text']}\n\n" for i in items),
+                          encoding="utf-8", newline="\n")
+    records = []
+    for item in items:
+        place = " — ".join(x for x in (item["book"], item["chapter"], item["section"]) if x)
+        records.append(enrich({**card_metadata(source_card), "id": item["id"],
+            "locator": f"{place}: parágrafo sem número antes da questão {item['precedes_question']}",
+            "precedes_question": item["precedes_question"], "text": item["text"],
+            "source_sha256": sha256(pdf), "normalized_sha256": sha256(normalized)}, item))
+    write_jsonl(out / "jsonl" / "paragrafos-sem-numero.jsonl", records)
+    write_json(out / "manifestos" / "paragrafos-sem-numero.json", finish_manifest(
+        {"source_sha256": sha256(pdf), "normalized_sha256": sha256(normalized)}, records))
+    return records
+
+
+def label(item):
+    return str(item["question_number"]) if "question_number" in item else \
+        f"§ antes da {item['precedes_question']}"
+
+
+def report(items, ai, human, out):
     import csv
-    path = out / "relatorio-itens.csv"
-    with path.open("w", encoding="utf-8-sig", newline="") as stream:
+    items = sorted(items, key=lambda i: (i.get("question_number", i.get("precedes_question", 0) - .5)))
+    with (out / "relatorio-itens.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream, delimiter=";")
-        writer.writerow(["questao", "lote", "status", "paginas_pdf", "paginas_fr", "sinais",
-                         "divergencias", "revisor", "data", "content_sha256"])
+        writer.writerow(["registro", "id", "lote", "status", "motivo", "liberavel_rag", "bloqueios",
+                         "paginas_pdf", "paginas_fr", "sinais", "notas_de_curadoria", "leitura_ia",
+                         "data_ia", "aprovador_humano", "data_humana", "content_sha256", "curation_sha256"])
         for item in items:
-            n = item["question_number"]
-            review = reviews.get(n) or {}
-            findings = " | ".join(f"[{f['type']}] {f['detail']}" for f in review.get("findings", []))
-            writer.writerow([n, (n - 1) // BATCH + 1, item["status"],
-                             f"{item['page_start']}-{item['page_end']}",
-                             "-".join(str(p) for p in ((item.get("french") or {}).get("pages") or [""])[::max(1, len((item.get("french") or {}).get("pages") or [""]) - 1)]),
-                             ", ".join(item["flags"]), item["status_reason"] or findings,
-                             review.get("reviewer", ""), review.get("date", ""), item["content_sha256"]])
-    return Counter(i["status"] for i in items)
+            pages = (item.get("french") or {}).get("pages") or []
+            machine, person = ai.get(item["id"]) or {}, human.get(item["id"]) or {}
+            writer.writerow([label(item), item["id"], unit_batch(item), item["status"],
+                item["status_reason"] or "", "sim" if item["rag_release"]["eligible"] else "não",
+                ", ".join(item["rag_release"]["blocked_by"]), f"{item['page_start']}-{item['page_end']}",
+                f"{pages[0]}-{pages[-1]}" if pages else "", ", ".join(item["flags"]),
+                " | ".join(f"[{n['severity']}/{n['type']}] {n['detail']}" for n in item["curation_notes"]),
+                machine.get("reviewer", ""), machine.get("date", ""), person.get("reviewer", ""),
+                person.get("date", ""), item["content_sha256"], item["curation_sha256"]])
+    counts = Counter(i["status"] for i in items)
+    cell = lambda v: re.sub(r"\s+", " ", str(v or "")).replace("|", "\\|")
+    lines = ["# Relatório de revisão", "", f"{len(items)} registros: " + ", ".join(
+             f"{counts[s]} `{s}`" for s in STATUSES if counts[s]) + ". Lidos por IA: "
+             f"{sum(i['id'] in ai for i in items)}. Liberáveis para o RAG: "
+             f"{sum(i['rag_release']['eligible'] for i in items)}.", "",
+             "Status individual de todos os registros em `relatorio-itens.csv`.", "",
+             "## Fila de decisão humana", "", "| Registro | Motivo |", "|---|---|"]
+    for item in items:
+        if item["status"] in ("needs_human", "pending"):
+            why = [item["status_reason"]] if item["status_reason"] else []
+            why += [f"{n['severity']}: {n['detail']}" for n in item["curation_notes"]
+                    if n["severity"] in ("grave", "moderada")]
+            why += sorted(BLOCKING & set(item["flags"]))
+            lines.append(f"| {label(item)} | {cell('; '.join(why))} |")
+    lines += ["", "## Notas de curadoria", "",
+              "| Registro | Gravidade | Tipo | Hipótese | Português | Francês (12ª ed.) | Nota |",
+              "|---|---|---|---|---|---|---|"]
+    for item in items:
+        for n in item["curation_notes"]:
+            ref = n.get("french_reference") or {}
+            where = f" (p. {ref['pdf_page']}, {ref['verified_on']})" if ref else ""
+            lines.append("| " + " | ".join(map(cell, (label(item), n["severity"], n["type"],
+                         n["hypothesis"], n.get("passage"), (ref.get("passage") or "") + where,
+                         n["detail"]))) + " |")
+    (out / "relatorio.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return counts
 
 
 def main():
@@ -613,7 +787,7 @@ def main():
     show.add_argument("--first", type=int, required=True)
     show.add_argument("--last", type=int, required=True)
     person = commands.add_parser("approve", help="uso exclusivo de revisores humanos")
-    person.add_argument("--item", type=int, action="append", required=True)
+    person.add_argument("--item", action="append", required=True, help="número da questão ou id do registro")
     person.add_argument("--reviewer", required=True)
     person.add_argument("--date", required=True, help="AAAA-MM-DD")
     person.add_argument("--comment", default="")
@@ -635,23 +809,40 @@ def main():
             lines, reread = french_lines(args.french)
             french = french_items(lines, manual=decisions.get("anchors"))
             compare(items, french)
+            loose_text = unnumbered(candidates)
+            for item in loose_text:
+                page, start = decisions.get("paragraphs", {}).get(item["id"], (None, None))
+                hits = [t for p, t in lines if p == page and t.strip().startswith(start)] if page else []
+                if len(hits) != 1:
+                    raise ValueError(f"{item['id']}: indique a página e o início no francês")
+                item["french"] = {"pages": [page], "anchor": "manual"}
             write_json(out / "itens.json", items)
+            write_json(out / "paragrafos.json", loose_text)
             write_json(out / "frances.json", {"source_sha256": FR_SHA256, "edition": FR_EDITION,
                        "ocr_reread_pages": reread, "items": list(french.values())})
             write_json(out / "fora-dos-itens.json", {"unlinked_notes": loose,
-                       "unassigned_lines": candidates["unassigned_lines"]})
-            print(f"{len(items)} itens; {len(french)} localizados no francês; {len(loose)} notas sem item.")
+                       "structural_lines": [l for l in candidates["unassigned_lines"]
+                       if COLORS.get(l["spans"][0]["color"]) != "gray"]})
+            print(f"{len(items)} itens; {len(french)} localizados no francês; "
+                  f"{len(loose)} notas sem item; {len(loose_text)} parágrafos sem número.")
         elif args.command == "build":
-            items, reviews = read_json(out / "itens.json"), load_reviews(out / "revisoes")
+            items, extra = read_json(out / "itens.json"), read_json(out / "paragrafos.json", [])
+            ai, human = load_reviews(out / "revisoes")
+            unknown = (set(ai) | set(human)) - {i["id"] for i in items + extra}
+            if unknown:
+                raise ValueError(f"revisão de registro inexistente: {sorted(unknown)}")
             card = read_json(args.source_card)
-            batches = args.batch or range(1, (LAST - 1) // BATCH + 2)
-            for item in items:
-                item["status"], item["status_reason"] = item_status(item, reviews.get(item["question_number"]))
-            for batch in batches:
-                build_batch(batch, items, reviews, card, args.pdf, out)
-            counts = report(items, reviews, out)
-            print(json.dumps(counts, ensure_ascii=False))
+            for item in items + extra:
+                item.update(assess(item, ai.get(item["id"]), human.get(item["id"])))
+            built = []
+            for batch in args.batch or range(1, (LAST - 1) // BATCH + 2):
+                built += build_batch(batch, items, card, args.pdf, out)
+            built += build_paragraphs(extra, card, args.pdf, out)
+            if not args.batch:  # único arquivo destinado à indexação; vazio até haver aprovações
+                write_jsonl(out / "liberados-rag.jsonl", [r for r in built if r["rag_release"]["eligible"]])
+            print(json.dumps(report(items + extra, ai, human, out), ensure_ascii=False))
         elif args.command == "approve":
+            args.item = [f"{EDITION_ID}-q{int(i):04d}" if i.isdigit() else i for i in args.item]
             approve(out, args.item, args.reviewer, args.date, args.comment)
             print(f"{len(args.item)} itens aprovados por {args.reviewer}; execute build.")
         else:
