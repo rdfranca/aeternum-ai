@@ -7,6 +7,7 @@ import sys
 import threading
 
 from .__main__ import load_records
+from .experimental import add_options, make_app
 from .rag import ExtractiveDemo, OllamaLocal, answer
 from .vector_search import build_index, corpus_profile, get_embedder
 
@@ -90,9 +91,10 @@ def handler_factory(app):
                 if self.headers.get_content_type()!="application/json":
                     raise ValueError("Formato inválido.")
                 raw=json.loads(self.rfile.read(size))
-                if not isinstance(raw,dict) or set(raw)!={"question"}:
+                history=getattr(app,"accepts_history",False)
+                if not isinstance(raw,dict) or not {"question"}<=set(raw)<=({"question","history"} if history else {"question"}):
                     raise ValueError("Formato de pergunta inválido.")
-                result=app.ask(raw["question"])
+                result=app.ask(raw["question"],raw.get("history",[])) if history else app.ask(raw["question"])
                 self._json(200,result)
             except (ValueError,TypeError,UnicodeError):
                 self._json(400,{"error":"Pergunta ou formato inválido."})
@@ -101,10 +103,18 @@ def handler_factory(app):
 
     return Handler
 
+def demo_app(args):
+    path=args.corpus or Path("data/pilot_kardec.jsonl" if args.pilot else "data/synthetic.jsonl")
+    return DemoApp(load_records(path),get_embedder(args),
+                   OllamaLocal(args.ollama_model) if args.ollama_model else ExtractiveDemo(),
+                   args.prompt.read_text(encoding="utf-8"),allow_pilot=args.pilot)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus",type=Path)
     parser.add_argument("--pilot",action="store_true",help="ativa piloto fixo de 3 questões; não produção")
+    parser.add_argument("--experimental",type=Path,metavar="ACERVO",help="RAG experimental com acervo privado, sem aprovação humana; não produção")
+    add_options(parser)
     parser.add_argument("--prompt",type=Path,default=Path("prompts/system.md"))
     parser.add_argument("--model-dir",type=Path)
     parser.add_argument("--model-revision")
@@ -113,11 +123,13 @@ def main():
     args=parser.parse_args()
     if not 1024<=args.port<=65535:
         parser.error("porta deve estar entre 1024 e 65535")
+    if args.experimental and (args.pilot or args.corpus):
+        parser.error("--experimental não pode ser combinado com --pilot ou --corpus")
     try:
-        path=args.corpus or Path("data/pilot_kardec.jsonl" if args.pilot else "data/synthetic.jsonl")
-        app=DemoApp(load_records(path),get_embedder(args),
-                    OllamaLocal(args.ollama_model) if args.ollama_model else ExtractiveDemo(),
-                    args.prompt.read_text(encoding="utf-8"),allow_pilot=args.pilot)
+        if args.experimental:
+            app=make_app(args)
+        else:
+            app=demo_app(args)
         with ThreadingHTTPServer(("127.0.0.1",args.port),handler_factory(app)) as server:
             print(f"Aeternum ({app.profile}): http://127.0.0.1:{args.port}",flush=True)
             server.serve_forever()

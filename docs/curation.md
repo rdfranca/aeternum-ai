@@ -64,7 +64,7 @@ Cada aprovação guarda dois hashes: `content_sha256` (texto) e `curation_sha256
 `record_sha256` inclui o hash do lote normalizado e muda quando um vizinho muda; por isso não serve de âncora para revisões.
 
 ## Liberação para o RAG
-`rag_release.eligible` exige aprovação humana válida **e** nenhuma nota `grave`. Uma pessoa pode aprovar o registro como acervo fiel, mas a nota grave continua bloqueando. Para liberar, é preciso reclassificá-la, o que derruba a aprovação anterior e pede outra. A indexação futura deve usar só `liberados-rag.jsonl`. O RAG atual recusa qualquer acervo real, e isso não foi alterado.
+`rag_release.eligible` exige aprovação humana válida **e** nenhuma nota `grave`. Uma pessoa pode aprovar o registro como acervo fiel, mas a nota grave continua bloqueando. Para liberar, é preciso reclassificá-la, o que derruba a aprovação anterior e pede outra. A indexação futura deve usar só `liberados-rag.jsonl`. O RAG padrão recusa qualquer acervo real. Única exceção, para teste local e opcional: o [modo experimental](experimental-rag.md), que também aceita `ai_compared` sem pendências e não altera `rag_release`.
 
 ## Status
 | Status | Significado |
