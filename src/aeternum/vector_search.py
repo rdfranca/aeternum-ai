@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from typing import Protocol
 
-from .__main__ import load_records, tokens
+from .__main__ import load_records, tokens, record_hash
 
 # Baseline lexical de teste: palavras funcionais não bastam para recuperar uma fonte.
 PT_STOPWORDS=frozenset("a as o os de da das do dos em no na nos nas e ou que se um uma uns umas por para com sem ao aos aonde onde como qual quais quem".split())
@@ -76,15 +76,31 @@ def normalized(vector):
         raise ValueError("vetor nulo ou norma inválida")
     return [x/norm for x in vector]
 
+PILOT_FINGERPRINTS={
+    "kardec-1860-pilot-q0001":"9b41d44de99192a255c8b2ce5d874bd6b2ebc2d4e586667c40762e01f34e1c7c",
+    "kardec-1860-pilot-q0002":"5a04e79b29d9a89efc9c6740270c7a09ac16bb6af855ad7014ed28d6b21db601",
+    "kardec-1860-pilot-q0003":"eefc0bd8b273ca2feccabc8a621ca814f023dd2273486826759fa4539b649e32",
+}
+
+def corpus_profile(records,allow_pilot=False):
+    if records and all(r.get("rights")=="synthetic" for r in records):
+        return "synthetic"
+    if allow_pilot and len(records)==len(PILOT_FINGERPRINTS):
+        actual={r.get("id"):record_hash(r) for r in records}
+        if actual==PILOT_FINGERPRINTS and all(
+            r.get("record_sha256")==PILOT_FINGERPRINTS.get(r.get("id")) for r in records
+        ):
+            return "kardec-pilot"
+    raise ValueError("esta versão permite somente dados sintéticos ou piloto doutrinário fixo explicitamente ativado; acervo real depende de aprovação e controle de direitos")
+
 def test_corpus_only(records):
-    if not records or any(r.get("rights")!="synthetic" for r in records):
-        raise ValueError("esta versão permite somente dados sintéticos; acervo real depende de aprovação e controle de direitos")
+    return corpus_profile(records)
 
 def provider_meta(embedder):
     return {"provider":embedder.name,"model_identity":embedder.identity}
 
-def build_index(records,embedder):
-    test_corpus_only(records)
+def build_index(records,embedder,*,allow_pilot=False):
+    profile=corpus_profile(records,allow_pilot)
     vectors=embedder.encode([r["text"] for r in records])
     if len(vectors)!=len(records):
         raise ValueError("quantidade de embeddings divergente")
@@ -92,16 +108,16 @@ def build_index(records,embedder):
     dimension=len(vectors[0])
     if any(len(v)!=dimension for v in vectors):
         raise ValueError("dimensões inconsistentes")
-    return {"schema_version":"0.1","synthetic_only":True,
+    return {"schema_version":"0.1","synthetic_only":profile=="synthetic","corpus_profile":profile,
             **provider_meta(embedder),"dimension":dimension,
             "entries":[{"id":r["id"],"record_sha256":r["record_sha256"],"vector":v}
                        for r,v in zip(records,vectors)]}
 
-def retrieve(index,records,query,embedder,top_k=5):
-    test_corpus_only(records)
+def retrieve(index,records,query,embedder,top_k=5,*,allow_pilot=False):
+    profile=corpus_profile(records,allow_pilot)
     if not query.strip() or type(top_k) is not int or top_k<1:
         raise ValueError("consulta ou top_k inválido")
-    if not isinstance(index,dict) or index.get("schema_version")!="0.1" or index.get("synthetic_only") is not True:
+    if not isinstance(index,dict) or index.get("schema_version")!="0.1" or index.get("synthetic_only") is not (profile=="synthetic") or index.get("corpus_profile","synthetic")!=profile:
         raise ValueError("índice incompatível")
     if any(index.get(key)!=value for key,value in provider_meta(embedder).items()):
         raise ValueError("provedor ou modelo diferente do utilizado na indexação")
@@ -135,7 +151,9 @@ def retrieve(index,records,query,embedder,top_k=5):
         hits.append({"id":hit["id"],"score":score,"record_sha256":hit["record_sha256"],
                      "reference":{"work":hit["work"],"edition":hit["edition"],"locator":hit["locator"],
                                   "language":hit["language"],"source":hit["source"]},
-                     "text":hit["text"],"synthetic":True})
+                     "text":hit["text"],"synthetic":profile=="synthetic"})
+        if profile=="kardec-pilot":
+            hits[-1]["reference"].update({"editorial_status":hit["editorial_status"],"content_type":hit["content_type"]})
     return sorted(hits,key=lambda item:(-item["score"],item["id"]))[:top_k]
 
 def get_embedder(args):

@@ -8,7 +8,7 @@ import threading
 
 from .__main__ import load_records
 from .rag import ExtractiveDemo, OllamaLocal, answer
-from .vector_search import build_index, get_embedder
+from .vector_search import build_index, corpus_profile, get_embedder
 
 STATIC=Path(__file__).with_name("static")
 ASSETS={"/":("index.html","text/html; charset=utf-8"),
@@ -16,23 +16,25 @@ ASSETS={"/":("index.html","text/html; charset=utf-8"),
         "/app.js":("app.js","text/javascript; charset=utf-8")}
 
 class DemoApp:
-    def __init__(self,records,embedder,generator,prompt):
+    def __init__(self,records,embedder,generator,prompt,*,allow_pilot=False):
         self.records=records
         self.embedder=embedder
         self.generator=generator
         self.prompt=prompt
-        self.index=build_index(records,embedder)
+        self.profile=corpus_profile(records,allow_pilot)
+        self.allow_pilot=allow_pilot
+        self.index=build_index(records,embedder,allow_pilot=allow_pilot)
         self.lock=threading.Lock()
 
     def config(self):
-        return {"synthetic_only":True,"generation_mode":self.generator.name,
+        return {"synthetic_only":self.profile=="synthetic","corpus_profile":self.profile,"generation_mode":self.generator.name,
                 "embedding_provider":self.embedder.name}
 
     def ask(self,question):
         if not isinstance(question,str) or not question.strip() or len(question)>4000:
             raise ValueError("Digite uma pergunta de até 4.000 caracteres.")
         with self.lock:
-            return answer(self.index,self.records,question,self.embedder,self.generator,self.prompt)
+            return answer(self.index,self.records,question,self.embedder,self.generator,self.prompt,allow_pilot=self.allow_pilot)
 
 def handler_factory(app):
     class Handler(BaseHTTPRequestHandler):
@@ -101,7 +103,8 @@ def handler_factory(app):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--corpus",type=Path,default=Path("data/synthetic.jsonl"))
+    parser.add_argument("--corpus",type=Path)
+    parser.add_argument("--pilot",action="store_true",help="ativa piloto fixo de 3 questões; não produção")
     parser.add_argument("--prompt",type=Path,default=Path("prompts/system.md"))
     parser.add_argument("--model-dir",type=Path)
     parser.add_argument("--model-revision")
@@ -111,11 +114,12 @@ def main():
     if not 1024<=args.port<=65535:
         parser.error("porta deve estar entre 1024 e 65535")
     try:
-        app=DemoApp(load_records(args.corpus),get_embedder(args),
+        path=args.corpus or Path("data/pilot_kardec.jsonl" if args.pilot else "data/synthetic.jsonl")
+        app=DemoApp(load_records(path),get_embedder(args),
                     OllamaLocal(args.ollama_model) if args.ollama_model else ExtractiveDemo(),
-                    args.prompt.read_text(encoding="utf-8"))
+                    args.prompt.read_text(encoding="utf-8"),allow_pilot=args.pilot)
         with ThreadingHTTPServer(("127.0.0.1",args.port),handler_factory(app)) as server:
-            print(f"Aeternum (dados fictícios): http://127.0.0.1:{args.port}",flush=True)
+            print(f"Aeternum ({app.profile}): http://127.0.0.1:{args.port}",flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         return 0
