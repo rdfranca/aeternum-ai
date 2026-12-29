@@ -27,11 +27,23 @@ class Generator(Protocol):
     name: str
     def generate(self, question: str, contexts: list[dict], system_prompt: str) -> dict: ...
 
+PILOT_ABSTENTION="Não encontrei evidências suficientes no acervo piloto."
+
+def pilot_synthesis(context):
+    prefix="Síntese da resposta: "
+    before,separator,after=context["text"].partition(prefix)
+    if not separator or not after.strip():
+        raise ValueError("síntese piloto ausente")
+    return after.strip()
+
+def is_pilot_context(context):
+    return context["reference"].get("editorial_status")=="pilot_unreviewed"
+
 class ExtractiveDemo:
     """Prova do pipeline sem LLM; devolve literalmente a primeira evidência."""
     name = "extractive-demo"
     def generate(self,question,contexts,system_prompt):
-        return {"status":"answered","answer":contexts[0]["text"],
+        return {"status":"answered","answer":pilot_synthesis(contexts[0]) if is_pilot_context(contexts[0]) else contexts[0]["text"],
                 "citations":[contexts[0]["id"]]}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -71,10 +83,12 @@ class OllamaLocal:
             raise ValueError("nenhuma fonte foi entregue ao gerador")
         schema=copy.deepcopy(RESPONSE_SCHEMA)
         schema["properties"]["citations"]["items"]["enum"]=source_ids
-        pilot=all(c["reference"].get("editorial_status")=="pilot_unreviewed" for c in contexts)
+        pilot=all(is_pilot_context(c) for c in contexts)
+        if pilot:
+            schema["properties"]["answer"]["enum"]=[pilot_synthesis(c) for c in contexts]+[PILOT_ABSTENTION]
         setting=("Esta execução é um piloto doutrinário não revisado, com sínteses em português "
                  "do original francês. Não use aspas nem apresente as sínteses como tradução literal. "
-                 "Responda segundo a fonte, sem apresentar crença como fato comprovado. "
+                 "Use no campo answer exclusivamente a síntese exata da fonte, sem o prefixo Síntese da resposta, ou a abstenção permitida. Não acrescente fatos, interpretações ou metadados. "
                  if pilot else "Esta execução é uma simulação com dados fictícios. Não apresente o conteúdo como doutrina real. ")
         payload={
             "model":self.model, "stream":False, "format":schema,
@@ -137,6 +151,9 @@ def validate_generation(generated,contexts):
                 "citations":[]}
     if not citations or len(set(citations))!=len(citations) or any(c not in available for c in citations):
         raise ValueError("modelo citou fonte ausente, repetida ou não forneceu referências")
+    if all(is_pilot_context(c) for c in contexts):
+        if len(citations)!=1 or answer.strip()!=pilot_synthesis(available[citations[0]]):
+            raise ValueError("resposta piloto diverge da síntese da fonte")
     verified=[{"id":c,"reference":available[c]["reference"],
                "record_sha256":available[c]["record_sha256"]} for c in citations]
     return {"status":status,"answer":answer,"citations":verified}
@@ -161,7 +178,7 @@ def answer(index,records,question,embedder,generator,system_prompt,top_k=3,*,all
         remaining-=cost
         contexts.append({key:hit[key] for key in ("id","record_sha256","reference","text")})
     metadata={"synthetic_only":profile=="synthetic","corpus_profile":profile,"generation_mode":generator.name,
-              "note":("Piloto doutrinário não revisado. Sínteses de trabalho; não são traduções literais." if profile=="kardec-pilot" else "Simulação.")+" Identidades das referências verificadas, não o suporte semântico de cada afirmação."}
+              "note":("Piloto doutrinário não revisado. Cobertura restrita e saída limitada às sínteses de trabalho; não são traduções literais." if profile=="kardec-pilot" else "Simulação.")+" Identidades das referências verificadas, não o suporte semântico de cada afirmação."}
     if not contexts:
         return {**metadata,"status":"insufficient_context",
                 "answer":("Não encontrei evidências suficientes no acervo piloto." if profile=="kardec-pilot" else "Não encontrei evidências suficientes no corpus de teste."),"citations":[]}
@@ -171,7 +188,7 @@ def answer(index,records,question,embedder,generator,system_prompt,top_k=3,*,all
     except ValueError as exc:
         # Não expõe resposta inválida, mesmo se o modelo tentou inventar uma referência.
         return {**metadata,"status":"generation_rejected",
-                "answer":"A resposta gerada não passou pela validação de referências.",
+                "answer":"A resposta gerada não passou pela validação de conteúdo ou referências.",
                 "citations":[],"diagnostic":str(exc)}
     if verified["status"]=="insufficient_context" and profile=="kardec-pilot":
         verified["answer"]="Não encontrei evidências suficientes no acervo piloto."
