@@ -9,6 +9,9 @@ from typing import Protocol
 
 from .__main__ import load_records, tokens
 
+# Baseline lexical de teste: palavras funcionais não bastam para recuperar uma fonte.
+PT_STOPWORDS=frozenset("a as o os de da das do dos em no na nos nas e ou que se um uma uns umas por para com sem ao aos aonde onde como qual quais quem".split())
+
 class Embedder(Protocol):
     name: str
     identity: str
@@ -117,15 +120,18 @@ def retrieve(index,records,query,embedder,top_k=5):
     if type(dimension) is not int or len(q)!=dimension:
         raise ValueError("dimensão da consulta incompatível")
     by_id={r["id"]:r for r in records}
+    informative_terms=tokens(query)-PT_STOPWORDS
     hits=[]
     for entry in entries:
         v=normalized(entry["vector"])
         if len(v)!=dimension:
             raise ValueError("dimensão de entrada incompatível")
         score=max(-1.0,min(1.0,math.fsum(a*b for a,b in zip(q,v))))
-        if embedder.name=="lexical-hash" and score<=0:
-            continue
         hit=by_id[entry["id"]]
+        if embedder.name=="lexical-hash" and (
+            score<=0 or not informative_terms.intersection(tokens(hit["text"])-PT_STOPWORDS)
+        ):
+            continue
         hits.append({"id":hit["id"],"score":score,"record_sha256":hit["record_sha256"],
                      "reference":{"work":hit["work"],"edition":hit["edition"],"locator":hit["locator"],
                                   "language":hit["language"],"source":hit["source"]},

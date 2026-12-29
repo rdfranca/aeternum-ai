@@ -74,3 +74,34 @@ class RagTest(unittest.TestCase):
         records[0]["rights"]="public_domain"
         with self.assertRaises(ValueError):
             self.ask(ExtractiveDemo(),records=records)
+
+    def test_constrained_ids_retry_and_no_thinking_qwen3(self):
+        calls=[]
+        def transport(payload,timeout):
+            calls.append(copy.deepcopy(payload))
+            citations=["not-allowed"] if len(calls)==1 else ["test-001"]
+            return {"message":{"content":json.dumps(
+                {"status":"answered","answer":"Simulação","citations":citations})}}
+        out=self.ask(OllamaLocal("qwen3:0.6b",transport=transport))
+        self.assertEqual(out["status"],"answered")
+        self.assertEqual(len(calls),2)
+        self.assertEqual(calls[0]["format"]["properties"]["citations"]["items"]["enum"],["test-001"])
+        self.assertIs(calls[0]["think"],False)
+        self.assertIn("allowed_citation_ids",calls[0]["messages"][1]["content"])
+
+    def test_retry_cannot_bypass_validation(self):
+        calls=[]
+        def transport(payload,timeout):
+            calls.append(payload)
+            return {"message":{"content":json.dumps(
+                {"status":"answered","answer":"Sem fonte","citations":[]})}}
+        out=self.ask(OllamaLocal("qwen3:0.6b",transport=transport))
+        self.assertEqual(out["status"],"generation_rejected")
+        self.assertEqual(len(calls),2)
+        self.assertEqual(out["citations"],[])
+
+    def test_out_of_scope_question_does_not_call_llm(self):
+        generator=FakeGenerator({})
+        out=self.ask(generator,"O que é Deus")
+        self.assertEqual(out["status"],"insufficient_context")
+        self.assertEqual(generator.calls,0)
