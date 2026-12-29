@@ -21,3 +21,6 @@ Use uma tag verificadamente local, não uma variante cloud. Para recuperação n
 A validação atual garante que a referência efetivamente pertence aos contextos recuperados, e não a correção semântica de todas as afirmações. O componente precisa de avaliação de groundedness, abstenção e segurança com um modelo real. No ambiente de desenvolvimento não havia Ollama nem pesos neurais; apenas a demonstração extrativa e a interface Ollama simulada foram testadas nesta fase.
 
 O corpus doutrinário real continua bloqueado por padrão. Não usar este módulo para orientar pessoas em produção.
+
+## Ajuste após teste real no PC
+O teste do mantenedor com Qwen3 0.6B retornou IDs de citações inválidos/ausentes (diagnóstico de validação). O adaptador agora cria um schema com enumeração dinâmica dos IDs permitidos, explicita-os na entrada, solicita think=false em modelos Qwen3 e tenta corrigir uma saída rejeitada apenas uma vez. O validador final continua obrigatório. O baseline lexical também exige pelo menos um termo informativo real em comum, em vez de aceitar uma colisão de hash ou coincidências apenas de palavras funcionais. Uma pergunta fora do corpus sintético deve se abster. A correção foi testada com transportes simulados; o reteste no modelo real do mantenedor é necessário.
