@@ -1,0 +1,23 @@
+{
+  "work": "O Livro dos Espíritos",
+  "author": "Allan Kardec",
+  "edition_id": "kardec-ery-lopes-v49",
+  "edition": "Luz Espírita, versão digital 4.9, 27/02/2024, baseada na 10ª edição francesa (1863)",
+  "language": "pt-BR",
+  "translator": "Ery Lopes",
+  "source": "https://www.juventudeespirita.com.br/wp-content/uploads/2024/04/O_livro_dos_espiritos.pdf",
+  "source_revision": "4.9 (27/02/2024)",
+  "source_sha256": "46c032099e35cfceb300084421a6fbe6b5b1ce3633d744c1abadf96d8e332a15",
+  "rights": "authorized",
+  "rights_evidence": "Declaração de reprodução e distribuição da tradução na página 2 do PDF, condicionada à fidelidade textual; manter identificação da fonte. Verificação de direitos da edição e revisão de conteúdo precedem publicação do corpus.",
+  "original_reference": {
+    "edition": "12ª edição francesa, Didier et Cie, Paris, 1864",
+    "language": "fr",
+    "source": "https://catalogue.bnf.fr/ark:/12148/cb30010962m",
+    "purpose": "Referência primária escolhida para futura conferência. Não confundir com a 10ª edição francesa usada pela tradução."
+  },
+  "page_count": 477,
+  "numbered_page_range": [59, 457],
+  "numbered_item_range": [1, 1019],
+  "editorial_status": "pending_review"
+}
