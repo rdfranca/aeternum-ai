@@ -2,7 +2,7 @@
 const form=document.getElementById("ask-form"),question=document.getElementById("question"),send=document.getElementById("send"),conversation=document.getElementById("conversation"),status=document.getElementById("status"),mode=document.getElementById("mode");
 let pilotMode=false;
 const suggestions=[...document.querySelectorAll("[data-question]")];
-function addTurn(kind,title,body,citations=[]){
+function addTurn(kind,title,body,citations=[],isPilot=pilotMode){
   const turn=document.createElement("article");turn.className="turn"+(kind==="user"?" user":"");
   const heading=document.createElement("h2");heading.textContent=title;
   const content=document.createElement("p");content.textContent=body;
@@ -11,8 +11,8 @@ function addTurn(kind,title,body,citations=[]){
     const list=document.createElement("ul");list.className="sources";
     for(const citation of citations){
       const ref=citation.reference,item=document.createElement("li");
-      item.textContent=(pilotMode?"Fonte piloto: ":"Fonte de teste: ")+ref.work+" · "+ref.locator+" · edição "+ref.edition+(ref.content_type?" · "+ref.content_type:"");
-      if(pilotMode&&ref.source&&ref.source.startsWith("https://fr.wikisource.org/")){const link=document.createElement("a");link.href=ref.source;link.target="_blank";link.rel="noopener noreferrer";link.textContent=" Ver original francês";item.append(link);}
+      item.textContent=(isPilot?"Fonte piloto: ":"Fonte de teste: ")+ref.work+" · "+ref.locator+" · edição "+ref.edition+(ref.content_type?" · "+ref.content_type:"");
+      if(isPilot&&ref.source&&ref.source.startsWith("https://fr.wikisource.org/")){const link=document.createElement("a");link.href=ref.source;link.target="_blank";link.rel="noopener noreferrer";link.textContent=" Ver original francês";item.append(link);}
       list.append(item);
     }
     turn.append(list);
@@ -29,8 +29,9 @@ async function ask(text){
     const response=await fetch("/api/ask",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({question:text})});
     const result=await response.json();
     if(!response.ok)throw new Error(result.error||"Não foi possível responder.");
-    addTurn("assistant",pilotMode?"Aeternum · piloto doutrinário":"Aeternum · simulação",result.answer,result.citations);
-    status.textContent=result.status==="answered"?"Identidades das referências verificadas.":"Sem resposta validada.";
+    const isPilot=result.corpus_profile==="kardec-pilot";
+    addTurn("assistant",isPilot?"Aeternum · piloto doutrinário":"Aeternum · simulação",result.answer,result.citations,isPilot);
+    status.textContent=result.status==="answered"?(isPilot?"Síntese e referência verificadas.":"Identidades das referências verificadas."):result.status==="insufficient_context"?"Pergunta fora da cobertura atual.":"Sem resposta validada.";
   }catch(error){status.className="status error";status.textContent=error.message||"Falha na conexão local.";}
   finally{busy(false);question.focus();}
 }

@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 import math
+import re
+import unicodedata
 from pathlib import Path
 import sys
 from typing import Protocol
@@ -82,6 +84,31 @@ PILOT_FINGERPRINTS={
     "kardec-1860-pilot-q0003":"eefc0bd8b273ca2feccabc8a621ca814f023dd2273486826759fa4539b649e32",
 }
 
+# Temporário: piloto pequeno, com cobertura explícita por intenção.
+# Não usar esta lista como mecanismo de busca do futuro acervo completo.
+PILOT_INTENTS={
+    "kardec-1860-pilot-q0001": {
+        "deus","o que e deus","quem e deus","que e deus","defina deus",
+        "qual a definicao de deus","qual e a definicao de deus",
+        "questao 1","questao 1 de o livro dos espiritos",
+    },
+    "kardec-1860-pilot-q0002": {
+        "infinito","o que e o infinito","o que e infinito","o que se entende por infinito",
+        "defina infinito","qual o significado de infinito","questao 2",
+    },
+    "kardec-1860-pilot-q0003": {
+        "podemos dizer que deus e o infinito","deus e o infinito","deus e infinito",
+        "deus e o mesmo que o infinito","questao 3",
+    },
+}
+
+def pilot_source_id(query):
+    folded="".join(c for c in unicodedata.normalize("NFD",query.casefold())
+                   if not unicodedata.combining(c))
+    normalized_query=" ".join(re.findall(r"\w+",folded))
+    return next((sid for sid,phrases in PILOT_INTENTS.items()
+                 if normalized_query in phrases),None)
+
 def corpus_profile(records,allow_pilot=False):
     if records and all(r.get("rights")=="synthetic" for r in records):
         return "synthetic"
@@ -128,6 +155,9 @@ def retrieve(index,records,query,embedder,top_k=5,*,allow_pilot=False):
     actual={r["id"]:r["record_sha256"] for r in records}
     if len(indexed)!=len(entries) or indexed!=actual:
         raise ValueError("índice desatualizado em relação ao corpus")
+    pilot_id=pilot_source_id(query) if profile=="kardec-pilot" else None
+    if profile=="kardec-pilot" and pilot_id is None:
+        return []
     query_vectors=embedder.encode([query])
     if len(query_vectors)!=1:
         raise ValueError("quantidade de embeddings da consulta divergente")
@@ -144,7 +174,9 @@ def retrieve(index,records,query,embedder,top_k=5,*,allow_pilot=False):
             raise ValueError("dimensão de entrada incompatível")
         score=max(-1.0,min(1.0,math.fsum(a*b for a,b in zip(q,v))))
         hit=by_id[entry["id"]]
-        if embedder.name=="lexical-hash" and (
+        if profile=="kardec-pilot" and hit["id"]!=pilot_id:
+            continue
+        if profile=="synthetic" and embedder.name=="lexical-hash" and (
             score<=0 or not informative_terms.intersection(tokens(hit["text"])-PT_STOPWORDS)
         ):
             continue
